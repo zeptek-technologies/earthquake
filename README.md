@@ -16,7 +16,8 @@ API (FastAPI) สำหรับดึงค่าความเร่งจา
         ├── c.py                 # ตัวแอป (เหมือนกันทุกสถานี ต่างแค่ STATION / STATION_NAME)
         ├── requirements.txt
         ├── runtime.txt          # python-3.11
-        └── .python-version      # 3.11 (numpy 1.26.4 ไม่รองรับ Python ที่ใหม่กว่า 3.12)
+        ├── .python-version      # 3.11 (numpy 1.26.4 ไม่รองรับ Python ที่ใหม่กว่า 3.12)
+        └── Procfile             # คำสั่ง start: uvicorn c:app --host 0.0.0.0 --port $PORT
 ```
 
 | สถานี | โฟลเดอร์ | STATION | หน้า realtime |
@@ -67,9 +68,10 @@ API (FastAPI) สำหรับดึงค่าความเร่งจา
 
 ค่าที่เหมือนกันทุก service (Settings):
 
+คำสั่ง start มาจาก `Procfile` ในแต่ละโฟลเดอร์ ไม่ต้องตั้งเอง
+
 | หัวข้อ | ค่า |
 |---|---|
-| Custom Start Command | `uvicorn c:app --host 0.0.0.0 --port $PORT` |
 | Healthcheck Path | `/health` |
 | Healthcheck Timeout | `300` |
 | Restart Policy | On Failure, retries `10` |
