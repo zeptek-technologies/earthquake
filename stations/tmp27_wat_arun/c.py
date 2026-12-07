@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -70,7 +71,12 @@ fdsn_client = None
 cached_data = None
 last_fetch_time = None
 is_fetching = False
-saved_exceedance_keys = set()
+
+# Exceedance events waiting to be written to Supabase (retried every fetch).
+MAX_PENDING_EXCEEDANCES = 1000
+pending_exceedances: List[Dict[str, Any]] = []
+supabase_status = "not checked"
+last_saved_at: Optional[str] = None
 
 
 class AccelerationData(BaseModel):
@@ -171,8 +177,9 @@ def detect_exceedance_ranges(
                 peak_time=utcdate_to_bangkok_iso(peak_time),
                 peak_abs_value=active_peak_value,
                 peak_x=acc["x"][active_peak],
-                peak_y=acc["y"][active_peak],
-                peak_z=acc["z"][active_peak],
+                # Channels can return different lengths; missing samples count as 0.
+                peak_y=acc["y"][active_peak] if active_peak < len(acc["y"]) else 0.0,
+                peak_z=acc["z"][active_peak] if active_peak < len(acc["z"]) else 0.0,
                 duration_seconds=((end_index - active_start) + 1) / sampling_rate,
             )
         )
@@ -199,6 +206,114 @@ def detect_exceedance_ranges(
     return ranges
 
 
+Series = tuple  # (start UTCDateTime, sampling rate, values)
+
+
+def value_at(series: Optional[Series], t) -> float:
+    if not series:
+        return 0.0
+    start, rate, values = series
+    index = int(round((t - start) * rate))
+    return values[index] if 0 <= index < len(values) else 0.0
+
+
+class ExceedanceTracker:
+    """Finds exceedance events on the x axis across successive fetches.
+
+    Each fetch returns an overlapping window, so samples are tracked by their
+    absolute time: every sample is examined once, an event still above the
+    threshold at the end of a window stays open into the next fetch, and an
+    event is reported once, when it ends. That makes one row per real event.
+    """
+
+    MAX_GAP_SECONDS = 2.0
+
+    def __init__(self, threshold: float, initial_samples: int):
+        self.threshold = threshold
+        self.initial_samples = initial_samples
+        self.last_time = None
+        self.active: Optional[Dict[str, Any]] = None
+
+    def feed(
+        self,
+        x: Series,
+        y: Optional[Series] = None,
+        z: Optional[Series] = None,
+    ) -> List[ExceedanceRange]:
+        start, rate, values = x
+        if rate <= 0 or not values:
+            return []
+
+        if self.last_time is None:
+            # After a (re)start only look at the most recent samples.
+            first = max(0, len(values) - self.initial_samples)
+        else:
+            first = max(0, int(math.floor((self.last_time - start) * rate + 0.5)) + 1)
+
+        completed: List[ExceedanceRange] = []
+        for index in range(first, len(values)):
+            t = start + index / rate
+            if (
+                self.active is not None
+                and self.last_time is not None
+                and t - self.last_time > self.MAX_GAP_SECONDS
+            ):
+                completed.append(self._close())
+
+            value = abs(values[index])
+            if value > self.threshold:
+                if self.active is None:
+                    self.active = {
+                        "start": t,
+                        "last": t,
+                        "count": 0,
+                        "rate": rate,
+                        "peak": -1.0,
+                    }
+                event = self.active
+                if value > event["peak"]:
+                    event.update(
+                        peak=value,
+                        peak_time=t,
+                        peak_offset=event["count"],
+                        peak_x=values[index],
+                        peak_y=value_at(y, t),
+                        peak_z=value_at(z, t),
+                    )
+                event["count"] += 1
+                event["last"] = t
+            elif self.active is not None:
+                completed.append(self._close())
+
+            self.last_time = t
+
+        return completed
+
+    def _close(self) -> ExceedanceRange:
+        event = self.active
+        self.active = None
+        return ExceedanceRange(
+            station=STATION,
+            network=NETWORK,
+            threshold=self.threshold,
+            # Indices are sample offsets within the event.
+            start_index=0,
+            end_index=event["count"] - 1,
+            start_time=utcdate_to_bangkok_iso(event["start"]),
+            end_time=utcdate_to_bangkok_iso(event["last"]),
+            peak_index=event["peak_offset"],
+            peak_time=utcdate_to_bangkok_iso(event["peak_time"]),
+            peak_abs_value=event["peak"],
+            peak_x=event["peak_x"],
+            peak_y=event["peak_y"],
+            peak_z=event["peak_z"],
+            duration_seconds=event["count"] / event["rate"],
+        )
+
+
+exceedance_tracker = ExceedanceTracker(EXCEEDANCE_THRESHOLD, NUM_SAMPLES)
+
+
 # API field name -> column name in public.exceedance_events (supabase_schema.sql).
 SUPABASE_COLUMN_MAP = {
     "threshold": "threshold_mg",
@@ -207,6 +322,10 @@ SUPABASE_COLUMN_MAP = {
     "peak_y": "peak_y_mg",
     "peak_z": "peak_z_mg",
 }
+SUPABASE_COLUMNS = [
+    SUPABASE_COLUMN_MAP.get(name, name)
+    for name in (getattr(ExceedanceRange, "model_fields", None) or ExceedanceRange.__fields__)
+]
 
 
 def exceedance_to_supabase_row(item: ExceedanceRange) -> Dict[str, Any]:
@@ -216,54 +335,79 @@ def exceedance_to_supabase_row(item: ExceedanceRange) -> Dict[str, Any]:
     }
 
 
-def save_exceedances_to_supabase(ranges: List[ExceedanceRange]) -> None:
-    if not SAVE_EXCEEDANCES or not ranges:
+def supabase_configured() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def supabase_request(method: str, query: str, body: Optional[bytes] = None, prefer: str = ""):
+    url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/{SUPABASE_TABLE}{query}"
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    req = request.Request(url, data=body, method=method, headers=headers)
+    with request.urlopen(req, timeout=10) as response:
+        return response.status
+
+
+def describe_supabase_error(exc: Exception) -> str:
+    if isinstance(exc, error.HTTPError):
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return f"HTTP {exc.code} {exc.reason} {detail}".strip()
+    return str(exc)
+
+
+def check_supabase() -> None:
+    """Check that the table exists with the expected columns (reads no rows)."""
+    global supabase_status
+    if not supabase_configured():
+        supabase_status = "not configured"
         return
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        print("[WARN] Supabase env vars not set; exceedance ranges were not saved")
-        return
-
-    rows = []
-    pending_keys = set()
-    for item in ranges:
-        dedupe_key = (item.station, item.start_time, item.end_time)
-        if dedupe_key in saved_exceedance_keys or dedupe_key in pending_keys:
-            continue
-        rows.append(exceedance_to_supabase_row(item))
-        pending_keys.add(dedupe_key)
-
-    if not rows:
-        return
-
-    url = (
-        f"{SUPABASE_URL.rstrip('/')}/rest/v1/{SUPABASE_TABLE}"
-        "?on_conflict=station,start_time,end_time"
-    )
-    req = request.Request(
-        url,
-        data=json.dumps(rows).encode("utf-8"),
-        method="POST",
-        headers={
-            "apikey": SUPABASE_SERVICE_ROLE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=ignore-duplicates,return=minimal",
-        },
-    )
-
     try:
-        with request.urlopen(req, timeout=10) as response:
-            if response.status in (200, 201, 204):
-                # Only remember rows once Supabase accepted them, so failed
-                # inserts are retried on the next fetch.
-                saved_exceedance_keys.update(pending_keys)
-            else:
-                print(f"[WARN] Supabase insert returned HTTP {response.status}")
-    except error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        print(f"[WARN] Supabase insert failed: HTTP {exc.code} {exc.reason} {detail}")
+        supabase_request("GET", f"?select={','.join(SUPABASE_COLUMNS)}&limit=0")
+        supabase_status = "ok"
     except Exception as exc:
-        print(f"[WARN] Supabase insert failed: {exc}")
+        supabase_status = f"error: {describe_supabase_error(exc)}"
+    print(f"[INFO] Supabase check: {supabase_status}")
+
+
+def save_exceedances_to_supabase(new_ranges: List[ExceedanceRange]) -> None:
+    """Queue finished events and write everything pending; retried on failure."""
+    global last_saved_at, supabase_status
+    if not SAVE_EXCEEDANCES:
+        return
+
+    pending_exceedances.extend(exceedance_to_supabase_row(item) for item in new_ranges)
+    if len(pending_exceedances) > MAX_PENDING_EXCEEDANCES:
+        dropped = len(pending_exceedances) - MAX_PENDING_EXCEEDANCES
+        del pending_exceedances[:dropped]
+        print(f"[WARN] Dropped {dropped} unsaved exceedance events (queue full)")
+    if not pending_exceedances:
+        return
+    if not supabase_configured():
+        print("[WARN] Supabase env vars not set; exceedance events were not saved")
+        return
+
+    batch = list(pending_exceedances)
+    try:
+        supabase_request(
+            "POST",
+            "?on_conflict=station,start_time,end_time",
+            body=json.dumps(batch).encode("utf-8"),
+            prefer="resolution=ignore-duplicates,return=minimal",
+        )
+    except Exception as exc:
+        supabase_status = f"error: {describe_supabase_error(exc)}"
+        print(f"[WARN] Supabase insert failed ({len(batch)} pending): {supabase_status}")
+        return
+
+    del pending_exceedances[: len(batch)]
+    supabase_status = "ok"
+    last_saved_at = thai_now().isoformat()
+    print(f"[INFO] Saved {len(batch)} exceedance event(s) to Supabase")
 
 
 def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
@@ -295,6 +439,7 @@ def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
 
         acc = {"x": [], "y": [], "z": []}
         sample_meta: Dict[str, Dict[str, Any]] = {}
+        full_windows: Dict[str, Series] = {}
 
         for trace in stream:
             if len(trace.data) == 0:
@@ -302,6 +447,11 @@ def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
 
             window_samples = [float(val) / API_VALUE_DIVISOR for val in trace.data]
             window_mean = sum(window_samples) / len(window_samples)
+            full_series: Series = (
+                trace.stats.starttime,
+                float(trace.stats.sampling_rate),
+                [val - window_mean for val in window_samples],
+            )
             recent_samples = window_samples[-min(NUM_SAMPLES, len(window_samples)) :]
             samples_list = [val - window_mean for val in recent_samples]
             sample_start_index = len(trace.data) - len(recent_samples)
@@ -312,15 +462,11 @@ def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
             }
 
             ch_name = trace.stats.channel
-            if ch_name == "ENE":
-                acc["x"] = samples_list
-                sample_meta["x"] = meta
-            elif ch_name == "ENN":
-                acc["y"] = samples_list
-                sample_meta["y"] = meta
-            elif ch_name == "ENZ":
-                acc["z"] = samples_list
-                sample_meta["z"] = meta
+            axis = {"ENE": "x", "ENN": "y", "ENZ": "z"}.get(ch_name)
+            if axis:
+                acc[axis] = samples_list
+                sample_meta[axis] = meta
+                full_windows[axis] = full_series
 
         for axis in ["x", "y", "z"]:
             if not acc[axis]:
@@ -335,7 +481,13 @@ def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
                 sampling_rate=ref_meta["sampling_rate"],
                 threshold=EXCEEDANCE_THRESHOLD,
             )
-            save_exceedances_to_supabase(exceedance_ranges)
+
+        finished_events: List[ExceedanceRange] = []
+        if "x" in full_windows:
+            finished_events = exceedance_tracker.feed(
+                full_windows["x"], full_windows.get("y"), full_windows.get("z")
+            )
+        save_exceedances_to_supabase(finished_events)
 
         thai_time_now = thai_now()
         data_time = thai_time_now - timedelta(seconds=5)
@@ -372,6 +524,7 @@ async def background_fetch_loop():
 @app.on_event("startup")
 async def startup():
     init_fdsn()
+    asyncio.create_task(asyncio.to_thread(check_supabase))
     asyncio.create_task(background_fetch_loop())
 
 
@@ -409,7 +562,12 @@ async def health():
         "station_name": STATION_NAME,
         "network": NETWORK,
         "exceedance_threshold": EXCEEDANCE_THRESHOLD,
-        "supabase_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
+        "supabase_configured": supabase_configured(),
+        "save_exceedances": SAVE_EXCEEDANCES,
+        "supabase_status": supabase_status,
+        "pending_exceedances": len(pending_exceedances),
+        "last_saved_at": last_saved_at,
+        "open_exceedance": exceedance_tracker.active is not None,
     }
 
 
