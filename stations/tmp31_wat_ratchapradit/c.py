@@ -27,8 +27,9 @@ FDSN_URLS = [
 ]
 ACTIVE_FDSN_SERVER = None
 
-# Wat Arun station: shown as TMP027 in the realtime UI, queried as TMP27.
-STATION = os.getenv("STATION", "TMP27")
+# Wat Ratchapradit station: realtime UI http://61.19.55.90/realtime/MU/index.php?sc=TMP31
+STATION = os.getenv("STATION", "TMP31")
+STATION_NAME = os.getenv("STATION_NAME", "Wat Ratchapradit")
 NETWORK = os.getenv("NETWORK", "MU")
 CHANNELS = ["ENE", "ENN", "ENZ"]
 
@@ -52,7 +53,7 @@ BANGKOK_TZ = timezone(timedelta(hours=7))
 
 
 app = FastAPI(
-    title="Earthquake Data API",
+    title=f"Earthquake Data API - {STATION_NAME} ({STATION})",
     description="Real-time Earthquake Waveform API",
     version="3.1.0",
 )
@@ -198,6 +199,23 @@ def detect_exceedance_ranges(
     return ranges
 
 
+# API field name -> column name in public.exceedance_events (supabase_schema.sql).
+SUPABASE_COLUMN_MAP = {
+    "threshold": "threshold_mg",
+    "peak_abs_value": "peak_mg",
+    "peak_x": "peak_x_mg",
+    "peak_y": "peak_y_mg",
+    "peak_z": "peak_z_mg",
+}
+
+
+def exceedance_to_supabase_row(item: ExceedanceRange) -> Dict[str, Any]:
+    return {
+        SUPABASE_COLUMN_MAP.get(key, key): value
+        for key, value in model_dump(item).items()
+    }
+
+
 def save_exceedances_to_supabase(ranges: List[ExceedanceRange]) -> None:
     if not SAVE_EXCEEDANCES or not ranges:
         return
@@ -206,12 +224,13 @@ def save_exceedances_to_supabase(ranges: List[ExceedanceRange]) -> None:
         return
 
     rows = []
+    pending_keys = set()
     for item in ranges:
         dedupe_key = (item.station, item.start_time, item.end_time)
-        if dedupe_key in saved_exceedance_keys:
+        if dedupe_key in saved_exceedance_keys or dedupe_key in pending_keys:
             continue
-        rows.append(model_dump(item))
-        saved_exceedance_keys.add(dedupe_key)
+        rows.append(exceedance_to_supabase_row(item))
+        pending_keys.add(dedupe_key)
 
     if not rows:
         return
@@ -234,10 +253,15 @@ def save_exceedances_to_supabase(ranges: List[ExceedanceRange]) -> None:
 
     try:
         with request.urlopen(req, timeout=10) as response:
-            if response.status not in (200, 201, 204):
+            if response.status in (200, 201, 204):
+                # Only remember rows once Supabase accepted them, so failed
+                # inserts are retried on the next fetch.
+                saved_exceedance_keys.update(pending_keys)
+            else:
                 print(f"[WARN] Supabase insert returned HTTP {response.status}")
     except error.HTTPError as exc:
-        print(f"[WARN] Supabase insert failed: HTTP {exc.code} {exc.reason}")
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        print(f"[WARN] Supabase insert failed: HTTP {exc.code} {exc.reason} {detail}")
     except Exception as exc:
         print(f"[WARN] Supabase insert failed: {exc}")
 
@@ -382,6 +406,7 @@ async def health():
         "obspy_available": OBSPY_AVAILABLE,
         "active_fdsn_server": ACTIVE_FDSN_SERVER,
         "station": STATION,
+        "station_name": STATION_NAME,
         "network": NETWORK,
         "exceedance_threshold": EXCEEDANCE_THRESHOLD,
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
