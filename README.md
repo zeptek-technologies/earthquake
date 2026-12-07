@@ -16,7 +16,7 @@ API (FastAPI) สำหรับดึงค่าความเร่งจา
         ├── c.py                 # ตัวแอป (เหมือนกันทุกสถานี ต่างแค่ STATION / STATION_NAME)
         ├── requirements.txt
         ├── runtime.txt          # python-3.11
-        └── railway.json         # คำสั่ง start, healthcheck, watch path ของสถานีนั้น
+        └── .python-version      # 3.11 (numpy 1.26.4 ไม่รองรับ Python ที่ใหม่กว่า 3.12)
 ```
 
 | สถานี | โฟลเดอร์ | STATION | หน้า realtime |
@@ -53,46 +53,57 @@ API (FastAPI) สำหรับดึงค่าความเร่งจา
 
 ## Deploy บน Railway
 
-แต่ละสถานีเป็น 1 service ใน Railway ทั้ง 3 service ใช้ GitHub repo เดียวกัน ต่างกันที่ Root Directory
+ทั้ง 3 สถานีอยู่ใน Railway project `renewed-stillness` (environment `production`)
+แยกเป็น 1 service ต่อ 1 สถานี ทุก service ต่อกับ GitHub repo `zeptek-technologies/earthquake` branch `main`
 
-### 1. เตรียม Supabase (ทำครั้งเดียว)
+> Railway เลิกรองรับ Config-as-code (`railway.json`) แล้ว service ใหม่เปิดใช้ไม่ได้
+> repo นี้จึงไม่มี `railway.json` ให้ตั้งค่าในหน้า **Settings** ของแต่ละ service ตามด้านล่างแทน
 
-เปิด Supabase → **SQL Editor** → วางเนื้อหา `supabase_schema.sql` แล้วกด Run
-ทุกสถานีบันทึกลงตารางเดียวกัน แยกกันด้วยคอลัมน์ `station`
-
-### 2. Push โค้ดขึ้น GitHub
-
-### 3. สร้าง service ต่อสถานี
-
-ทำซ้ำข้อนี้กับทุกสถานี (ตัวอย่างใช้วัดราชบพิธ):
-
-1. ใน Railway project กด **+ Create → GitHub Repo** → เลือก `zeptek-technologies/earthquake`
-2. เข้า service → **Settings**
-   - **Source → Root Directory:** `/stations/tmp26_wat_ratchabophit`
-   - **Config-as-code → Railway Config File:** `/stations/tmp26_wat_ratchabophit/railway.json`
-     (ต้องใส่ path เต็มจาก root ของ repo — Railway ไม่หาไฟล์นี้ใน Root Directory ให้เอง)
-   - ตั้งชื่อ service ให้จำง่าย เช่น `tmp26-wat-ratchabophit`
-3. **Variables:** ใส่ `SUPABASE_URL` และ `SUPABASE_SERVICE_ROLE_KEY`
-   (แนะนำให้ตั้งเป็น **Shared Variables** ที่ Project Settings ครั้งเดียว แล้วอ้างใน service ด้วย
-   `${{shared.SUPABASE_URL}}` และ `${{shared.SUPABASE_SERVICE_ROLE_KEY}}`)
-4. **Settings → Networking → Generate Domain** เพื่อให้ได้ URL สาธารณะ
-5. กด **Deploy** แล้วเปิด `https://<domain>/health` ต้องเห็น `"station": "TMP26"`
-   และ `"supabase_configured": true`
-
-| service | Root Directory | Railway Config File |
+| service | Root Directory | Watch Paths |
 |---|---|---|
-| วัดอรุณ | `/stations/tmp27_wat_arun` | `/stations/tmp27_wat_arun/railway.json` |
-| วัดราชบพิธ | `/stations/tmp26_wat_ratchabophit` | `/stations/tmp26_wat_ratchabophit/railway.json` |
-| วัดราชประดิษฐ | `/stations/tmp31_wat_ratchapradit` | `/stations/tmp31_wat_ratchapradit/railway.json` |
+| `earthquake_wat_arun` | `/stations/tmp27_wat_arun` | `/stations/tmp27_wat_arun/**` |
+| `earthquake_wat_ratchabophit` | `/stations/tmp26_wat_ratchabophit` | `/stations/tmp26_wat_ratchabophit/**` |
+| `earthquake_wat_ratchapradit` | `/stations/tmp31_wat_ratchapradit` | `/stations/tmp31_wat_ratchapradit/**` |
 
-`railway.json` ของแต่ละสถานีตั้ง watch path ไว้ เมื่อ push จะ deploy ใหม่เฉพาะสถานีที่มีไฟล์เปลี่ยน
+ค่าที่เหมือนกันทุก service (Settings):
 
-### ถ้ามี service วัดอรุณที่ deploy จาก root ของ repo อยู่แล้ว
+| หัวข้อ | ค่า |
+|---|---|
+| Custom Start Command | `uvicorn c:app --host 0.0.0.0 --port $PORT` |
+| Healthcheck Path | `/health` |
+| Healthcheck Timeout | `300` |
+| Restart Policy | On Failure, retries `10` |
 
-ไฟล์ของวัดอรุณย้ายไปอยู่ที่ `stations/tmp27_wat_arun/` แล้ว ให้แก้ service เดิม
-**Root Directory** และ **Railway Config File** ตามตารางด้านบน ก่อนหรือทันทีหลัง push
-ไม่อย่างนั้น build ใหม่จะหา `c.py` ไม่เจอ (ระหว่างนั้น Railway ยังรันเวอร์ชันเดิมไว้ให้)
-URL และ Variables เดิมใช้ต่อได้
+### Variables
+
+`earthquake_wat_arun` เก็บค่า Supabase และค่าตั้งต้นไว้ service อื่นอ้างค่าจากตัวนี้ด้วย reference
+(ไม่ต้อง copy key ไปหลายที่) — ใส่ผ่าน **Variables → Raw Editor**:
+
+```
+CACHE_INTERVAL=${{earthquake_wat_arun.CACHE_INTERVAL}}
+FETCH_WINDOW=${{earthquake_wat_arun.FETCH_WINDOW}}
+NETWORK=${{earthquake_wat_arun.NETWORK}}
+NUM_SAMPLES=${{earthquake_wat_arun.NUM_SAMPLES}}
+SAVE_EXCEEDANCES=${{earthquake_wat_arun.SAVE_EXCEEDANCES}}
+SUPABASE_URL=${{earthquake_wat_arun.SUPABASE_URL}}
+SUPABASE_SERVICE_ROLE_KEY=${{earthquake_wat_arun.SUPABASE_SERVICE_ROLE_KEY}}
+SUPABASE_TABLE=${{earthquake_wat_arun.SUPABASE_TABLE}}
+```
+
+**ห้าม** อ้าง `STATION` จาก `earthquake_wat_arun` — แต่ละโฟลเดอร์มีค่า STATION ของตัวเองอยู่แล้ว
+
+### เพิ่มสถานีใหม่
+
+1. copy โฟลเดอร์สถานีที่มีอยู่ แก้ `STATION` / `STATION_NAME` ใน `c.py` แล้ว push
+2. Railway project → **+ Add → GitHub Repository** → `zeptek-technologies/earthquake`
+3. ตั้งชื่อ service, Root Directory, Watch Paths และค่าในตารางด้านบน
+4. ใส่ Variables ตามด้านบน → **Settings → Networking → Generate Domain**
+5. เปิด `https://<domain>/health` ต้องเห็น `station` ถูกต้อง และ `supabase_configured: true`
+
+### Supabase
+
+ตาราง `exceedance_events` สร้างจาก `supabase_schema.sql` (รันใน SQL Editor ครั้งเดียว)
+ทุกสถานีบันทึกลงตารางเดียวกัน แยกกันด้วยคอลัมน์ `station`
 
 ## รันบนเครื่อง
 
