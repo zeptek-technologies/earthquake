@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib import error, request
 
+import numpy as np
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -39,6 +41,14 @@ CACHE_INTERVAL = int(os.getenv("CACHE_INTERVAL", "5"))
 NUM_SAMPLES = int(os.getenv("NUM_SAMPLES", "500"))
 API_VALUE_DIVISOR = float(os.getenv("API_VALUE_DIVISOR", "26164"))
 EXCEEDANCE_THRESHOLD = float(os.getenv("EXCEEDANCE_THRESHOLD", "0.02"))
+# The data logger sometimes shifts samples between channels for a moment (a
+# channel briefly reads another channel's level, ~1 g away). A sample that is
+# further than this from its channel's baseline on any axis is treated as a
+# glitch and ignored on all axes. Real shaking in Bangkok is far below 3 m/s^2.
+MAX_VALID_ACCEL = float(os.getenv("MAX_VALID_ACCEL", "3.0"))
+# Shaking oscillates through zero, so an event only ends once |x| has stayed
+# at or below the threshold for this long; one earthquake gives one row.
+EVENT_END_HOLD_SECONDS = float(os.getenv("EVENT_END_HOLD_SECONDS", "2.0"))
 
 SAVE_EXCEEDANCES = os.getenv("SAVE_EXCEEDANCES", "true").lower() in {
     "1",
@@ -77,6 +87,7 @@ MAX_PENDING_EXCEEDANCES = 1000
 pending_exceedances: List[Dict[str, Any]] = []
 supabase_status = "not checked"
 last_saved_at: Optional[str] = None
+ignored_samples_last_fetch = 0
 
 
 class AccelerationData(BaseModel):
@@ -214,7 +225,32 @@ def value_at(series: Optional[Series], t) -> float:
         return 0.0
     start, rate, values = series
     index = int(round((t - start) * rate))
-    return values[index] if 0 <= index < len(values) else 0.0
+    value = values[index] if 0 <= index < len(values) else None
+    return 0.0 if value is None else value
+
+
+def ignore_glitches(windows: Dict[str, Series]):
+    """Mark samples that jump more than MAX_VALID_ACCEL on any axis as None.
+
+    Returns the cleaned windows and how many sample times were ignored.
+    """
+    bad_times = set()
+    for start, rate, values in windows.values():
+        base = int(round(start.timestamp * rate))
+        bad_times.update(
+            base + index
+            for index, value in enumerate(values)
+            if value is not None and abs(value) > MAX_VALID_ACCEL
+        )
+    cleaned: Dict[str, Series] = {}
+    for axis, (start, rate, values) in windows.items():
+        base = int(round(start.timestamp * rate))
+        cleaned[axis] = (
+            start,
+            rate,
+            [None if base + index in bad_times else value for index, value in enumerate(values)],
+        )
+    return cleaned, len(bad_times)
 
 
 class ExceedanceTracker:
@@ -223,14 +259,17 @@ class ExceedanceTracker:
     Each fetch returns an overlapping window, so samples are tracked by their
     absolute time: every sample is examined once, an event still above the
     threshold at the end of a window stays open into the next fetch, and an
-    event is reported once, when it ends. That makes one row per real event.
+    event is reported once, when it ends: after |x| has stayed at or below the
+    threshold for end_hold seconds, at a data gap, or at a glitch sample.
+    That makes one row per real event.
     """
 
     MAX_GAP_SECONDS = 2.0
 
-    def __init__(self, threshold: float, initial_samples: int):
+    def __init__(self, threshold: float, initial_samples: int, end_hold: float = 2.0):
         self.threshold = threshold
         self.initial_samples = initial_samples
+        self.end_hold = end_hold
         self.last_time = None
         self.active: Optional[Dict[str, Any]] = None
 
@@ -260,29 +299,28 @@ class ExceedanceTracker:
             ):
                 completed.append(self._close())
 
+            if values[index] is None:
+                # Glitch sample: ignore it, and end any event running through it.
+                if self.active is not None:
+                    completed.append(self._close())
+                self.last_time = t
+                continue
+
             value = abs(values[index])
             if value > self.threshold:
                 if self.active is None:
-                    self.active = {
-                        "start": t,
-                        "last": t,
-                        "count": 0,
-                        "rate": rate,
-                        "peak": -1.0,
-                    }
+                    self.active = {"start": t, "last": t, "rate": rate, "peak": -1.0}
                 event = self.active
                 if value > event["peak"]:
                     event.update(
                         peak=value,
                         peak_time=t,
-                        peak_offset=event["count"],
                         peak_x=values[index],
                         peak_y=value_at(y, t),
                         peak_z=value_at(z, t),
                     )
-                event["count"] += 1
                 event["last"] = t
-            elif self.active is not None:
+            elif self.active is not None and t - self.active["last"] >= self.end_hold:
                 completed.append(self._close())
 
             self.last_time = t
@@ -292,26 +330,29 @@ class ExceedanceTracker:
     def _close(self) -> ExceedanceRange:
         event = self.active
         self.active = None
+        rate = event["rate"]
         return ExceedanceRange(
             station=STATION,
             network=NETWORK,
             threshold=self.threshold,
-            # Indices are sample offsets within the event.
+            # Indices are sample offsets from the start of the event.
             start_index=0,
-            end_index=event["count"] - 1,
+            end_index=int(round((event["last"] - event["start"]) * rate)),
             start_time=utcdate_to_bangkok_iso(event["start"]),
             end_time=utcdate_to_bangkok_iso(event["last"]),
-            peak_index=event["peak_offset"],
+            peak_index=int(round((event["peak_time"] - event["start"]) * rate)),
             peak_time=utcdate_to_bangkok_iso(event["peak_time"]),
             peak_abs_value=event["peak"],
             peak_x=event["peak_x"],
             peak_y=event["peak_y"],
             peak_z=event["peak_z"],
-            duration_seconds=event["count"] / event["rate"],
+            duration_seconds=(event["last"] - event["start"]) + 1 / rate,
         )
 
 
-exceedance_tracker = ExceedanceTracker(EXCEEDANCE_THRESHOLD, NUM_SAMPLES)
+exceedance_tracker = ExceedanceTracker(
+    EXCEEDANCE_THRESHOLD, NUM_SAMPLES, EVENT_END_HOLD_SECONDS
+)
 
 
 # API field name -> column name in public.exceedance_events (supabase_schema.sql).
@@ -411,7 +452,7 @@ def save_exceedances_to_supabase(new_ranges: List[ExceedanceRange]) -> None:
 
 
 def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
-    global cached_data, last_fetch_time, is_fetching, fdsn_client
+    global cached_data, last_fetch_time, is_fetching, fdsn_client, ignored_samples_last_fetch
     if is_fetching:
         return cached_data
     is_fetching = True
@@ -445,28 +486,30 @@ def fetch_earthquake_data_sync() -> Optional[EarthquakeData]:
             if len(trace.data) == 0:
                 continue
 
-            window_samples = [float(val) / API_VALUE_DIVISOR for val in trace.data]
-            window_mean = sum(window_samples) / len(window_samples)
+            window_samples = trace.data.astype(float) / API_VALUE_DIVISOR
+            # Median, not mean: channel-shift glitches must not move the baseline.
+            baseline = float(np.median(window_samples))
             full_series: Series = (
                 trace.stats.starttime,
                 float(trace.stats.sampling_rate),
-                [val - window_mean for val in window_samples],
+                (window_samples - baseline).tolist(),
             )
-            recent_samples = window_samples[-min(NUM_SAMPLES, len(window_samples)) :]
-            samples_list = [val - window_mean for val in recent_samples]
-            sample_start_index = len(trace.data) - len(recent_samples)
-            meta = {
-                "start_time": trace.stats.starttime
-                + (sample_start_index / trace.stats.sampling_rate),
-                "sampling_rate": float(trace.stats.sampling_rate),
-            }
 
             ch_name = trace.stats.channel
             axis = {"ENE": "x", "ENN": "y", "ENZ": "z"}.get(ch_name)
             if axis:
-                acc[axis] = samples_list
-                sample_meta[axis] = meta
                 full_windows[axis] = full_series
+
+        full_windows, ignored = ignore_glitches(full_windows)
+        ignored_samples_last_fetch = ignored
+
+        for axis, (series_start, rate, values) in full_windows.items():
+            recent = values[-min(NUM_SAMPLES, len(values)) :]
+            acc[axis] = [0.0 if value is None else value for value in recent]
+            sample_meta[axis] = {
+                "start_time": series_start + (len(values) - len(recent)) / rate,
+                "sampling_rate": rate,
+            }
 
         for axis in ["x", "y", "z"]:
             if not acc[axis]:
@@ -568,6 +611,9 @@ async def health():
         "pending_exceedances": len(pending_exceedances),
         "last_saved_at": last_saved_at,
         "open_exceedance": exceedance_tracker.active is not None,
+        "max_valid_accel": MAX_VALID_ACCEL,
+        "event_end_hold_seconds": EVENT_END_HOLD_SECONDS,
+        "ignored_samples_last_fetch": ignored_samples_last_fetch,
     }
 
 
